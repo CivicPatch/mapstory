@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<!-- Constraint: de.pmtiles is read from this folder because the CDN sends no CORS headers. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mapstory: layers example</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css">
+  <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/pmtiles@4/dist/pmtiles.js"></script>
+  <style>
+    body { margin: 0; display: grid; grid-template-columns: 18rem 1fr; height: 100vh; font: 14px/1.4 system-ui, sans-serif; }
+    aside { padding: 1rem; overflow-y: auto; border-right: 1px solid #ccc; }
+    h1 { font-size: 1rem; margin: 0 0 1rem; }
+    fieldset { border: 1px solid #ccc; margin: 0 0 1rem; padding: 0.5rem 0.75rem; min-width: 0; }
+    legend { font-weight: 600; }
+    label { display: block; margin: 0.25rem 0; }
+    input[type="range"], input[type="file"] { display: block; width: 100%; }
+    #status { color: #555; }
+    #map { height: 100%; }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1>Wilmington, DE council districts</h1>
+
+    <fieldset>
+      <legend>3. Generated lines</legend>
+      <label><input type="checkbox" id="lines-show" checked> Show</label>
+      <label>Opacity <input type="range" id="lines-opacity" min="0" max="1" step="0.05" value="1"></label>
+      <button type="button" disabled>Generate lines (to build)</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>2. Uploaded map</legend>
+      <label>PDF or image <input type="file" id="upload" accept="application/pdf,image/*"></label>
+      <label><input type="checkbox" id="upload-show" checked> Show</label>
+      <label>Opacity <input type="range" id="upload-opacity" min="0" max="1" step="0.05" value="0.5"></label>
+      <label><input type="checkbox" id="upload-lock"> Lock position</label>
+      <p>A GeoPDF places itself. Anything else: drag the four corner pins until its city edge sits on the blue outline.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>1. City</legend>
+      <label><input type="checkbox" id="city-show" checked> Show</label>
+      <label>Opacity <input type="range" id="city-opacity" min="0" max="1" step="0.05" value="1"></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Basemap</legend>
+      <label><input type="checkbox" id="basemap-show" checked> Show</label>
+    </fieldset>
+
+    <p id="status" role="status"></p>
+  </aside>
+  <div id="map"></div>
+
+  <script type="module">
+    import * as pdfjs from 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs';
+    import { PDFArray, PDFDocument, PDFName } from 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/+esm';
+    pdfjs.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs';
+
+    const TILES_KEY = 'de.pmtiles';
+    const CITY_OCDID = 'ocd-jurisdiction/country:us/state:de/place:wilmington/government';
+    const CITY_CENTER = [-75.546, 39.746];
+    const CITY_COLOR = '#2b6cb0';
+    const LINES_COLOR = '#c2410c';
+    const CITY_FILL_OPACITY = 0.15;
+    const MAX_RENDER_PX = 4096;
+
+    const statusEl = document.getElementById('status');
+
+    // Contract: pmtiles calls getKey and getBytes; this serves byte ranges from a file loaded whole.
+    class BufferSource {
+      constructor(key, buffer) { this.key = key; this.buffer = buffer; }
+      getKey() { return this.key; }
+      async getBytes(offset, length) { return { data: this.buffer.slice(offset, offset + length) }; }
+    }
+
+    async function loadTiles() {
+      const response = await fetch(TILES_KEY);
+      if (!response.ok) {
+        throw new Error(`${TILES_KEY} not found next to this page. See the comment at the top of the file.`);
+      }
+      const protocol = new pmtiles.Protocol();
+      maplibregl.addProtocol('pmtiles', protocol.tile);
+      protocol.add(new pmtiles.PMTiles(new BufferSource(TILES_KEY, await response.arrayBuffer())));
+    }
+
+    function cityFilter() {
+      return ['==', ['get', 'jurisdiction_ocdid'], CITY_OCDID];
+    }
+
+    function buildStyle() {
+      return {
+        version: 8,
+        sources: {
+          osm: {
+            type: 'raster',
+            tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+            tileSize: 256,
+            attribution: '&copy; OpenStreetMap contributors',
+          },
+          city: { type: 'vector', url: `pmtiles://${TILES_KEY}` },
+          lines: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
+        },
+        layers: [
+          { id: 'basemap', type: 'raster', source: 'osm' },
+          { id: 'city-fill', type: 'fill', source: 'city', 'source-layer': 'local', filter: cityFilter(),
+            paint: { 'fill-color': CITY_COLOR, 'fill-opacity': CITY_FILL_OPACITY } },
+          { id: 'city-line', type: 'line', source: 'city', 'source-layer': 'local', filter: cityFilter(),
+            paint: { 'line-color': CITY_COLOR, 'line-width': 2 } },
+          { id: 'lines', type: 'line', source: 'lines', paint: { 'line-color': LINES_COLOR, 'line-width': 3 } },
+        ],
+      };
+    }
+
+    function numbersOf(array) {
+      return array.asArray().map((_, index) => array.lookup(index).asNumber());
+    }
+
+    // Invariant: corners run top-left, top-right, bottom-right, bottom-left, as MapLibre's image source wants.
+    // LPTS places each GPTS point in the frame, 0..1 with y up as in PDF space.
+    function geoCorners(lpts, gpts) {
+      const wanted = [[0, 1], [1, 1], [1, 0], [0, 0]];
+      const corners = [];
+      for (const [u, v] of wanted) {
+        let found = null;
+        for (let index = 0; index < lpts.length / 2; index += 1) {
+          if (lpts[index * 2] === u && lpts[index * 2 + 1] === v) {
+            found = [gpts[index * 2 + 1], gpts[index * 2]];
+          }
+        }
+        if (!found) return null;
+        corners.push(found);
+      }
+      return corners;
+    }
+
+    // A GeoPDF's map frame: /VP on the page, one viewport whose /Measure is /GEO. Anything else is placed by hand.
+    async function readGeoFrame(bytes) {
+      const pdfDocument = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
+      const viewports = pdfDocument.getPage(0).node.lookup(PDFName.of('VP'));
+      if (!(viewports instanceof PDFArray)) return null;
+      const frames = [];
+      for (let index = 0; index < viewports.size(); index += 1) {
+        const viewport = viewports.lookup(index);
+        const measure = viewport.lookup(PDFName.of('Measure'));
+        if (!measure || measure.lookup(PDFName.of('Subtype')) !== PDFName.of('GEO')) continue;
+        const lpts = measure.lookup(PDFName.of('LPTS'));
+        const gpts = measure.lookup(PDFName.of('GPTS'));
+        if (!lpts || !gpts) continue;
+        const corners = geoCorners(numbersOf(lpts), numbersOf(gpts));
+        if (corners) frames.push({ bbox: numbersOf(viewport.lookup(PDFName.of('BBox'))), corners });
+      }
+      return frames.length === 1 ? frames[0] : null;
+    }
+
+    function cropToFrame(canvas, viewport, bbox) {
+      const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(bbox);
+      const left = Math.min(x1, x2);
+      const top = Math.min(y1, y2);
+      const cropped = document.createElement('canvas');
+      cropped.width = Math.round(Math.abs(x2 - x1));
+      cropped.height = Math.round(Math.abs(y2 - y1));
+      cropped.getContext('2d').drawImage(canvas, -left, -top);
+      return cropped;
+    }
+
+    async function readPdf(file) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const frame = await readGeoFrame(bytes);
+      // Constraint: pdf.js moves the buffer to its worker, so it gets a copy.
+      const pdf = await pdfjs.getDocument({ data: bytes.slice() }).promise;
+      const page = await pdf.getPage(1);
+      const unscaled = page.getViewport({ scale: 1 });
+      const scale = Math.min(2, MAX_RENDER_PX / Math.max(unscaled.width, unscaled.height));
+      const viewport = page.getViewport({ scale });
+      const canvas = document.createElement('canvas');
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+      const image = frame ? cropToFrame(canvas, viewport, frame.bbox) : canvas;
+      return { url: image.toDataURL('image/png'), corners: frame ? frame.corners : null };
+    }
+
+    async function readUpload(file) {
+      if (file.type === 'application/pdf') {
+        return readPdf(file);
+      }
+      return { url: URL.createObjectURL(file), corners: null };
+    }
+
+    function imageSize(url) {
+      return new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
+        image.onerror = reject;
+        image.src = url;
+      });
+    }
+
+    function startingCorners(map, size) {
+      const canvas = map.getCanvas();
+      const height = canvas.clientHeight * 0.8;
+      const width = height * (size.width / size.height);
+      const left = (canvas.clientWidth - width) / 2;
+      const top = canvas.clientHeight * 0.1;
+      const points = [[left, top], [left + width, top], [left + width, top + height], [left, top + height]];
+      return points.map((point) => map.unproject(point).toArray());
+    }
+
+    // Contract: layer 3 places a point given in uploaded-map pixels (0..width, 0..height) through layer 2's corners.
+    function pixelToLngLat(x, y, size, corners) {
+      const u = x / size.width;
+      const v = y / size.height;
+      const [topLeft, topRight, bottomRight, bottomLeft] = corners;
+      const top = [topLeft[0] + (topRight[0] - topLeft[0]) * u, topLeft[1] + (topRight[1] - topLeft[1]) * u];
+      const bottom = [bottomLeft[0] + (bottomRight[0] - bottomLeft[0]) * u, bottomLeft[1] + (bottomRight[1] - bottomLeft[1]) * u];
+      return [top[0] + (bottom[0] - top[0]) * v, top[1] + (bottom[1] - top[1]) * v];
+    }
+
+    function showUpload(map, upload, size) {
+      const placedByFile = upload.corners !== null;
+      const corners = placedByFile ? upload.corners : startingCorners(map, size);
+      const url = upload.url;
+      if (map.getLayer('upload')) {
+        map.removeLayer('upload');
+        map.removeSource('upload');
+      }
+      map.addSource('upload', { type: 'image', url, coordinates: corners });
+      map.addLayer({ id: 'upload', type: 'raster', source: 'upload',
+        layout: { visibility: document.getElementById('upload-show').checked ? 'visible' : 'none' },
+        paint: { 'raster-opacity': Number(document.getElementById('upload-opacity').value) } }, 'lines');
+      if (placedByFile) return [];
+      return corners.map((corner, index) => {
+        const marker = new maplibregl.Marker({ draggable: true }).setLngLat(corner).addTo(map);
+        marker.on('drag', () => {
+          corners[index] = marker.getLngLat().toArray();
+          map.getSource('upload').setCoordinates(corners);
+        });
+        return marker;
+      });
+    }
+
+    function bindVisibility(map, inputId, layerIds) {
+      document.getElementById(inputId).addEventListener('change', (event) => {
+        const visibility = event.target.checked ? 'visible' : 'none';
+        for (const id of layerIds) {
+          if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', visibility);
+        }
+      });
+    }
+
+    function bindOpacity(map, inputId, apply) {
+      document.getElementById(inputId).addEventListener('input', (event) => apply(Number(event.target.value)));
+    }
+
+    function bindControls(map, markersRef) {
+      bindVisibility(map, 'basemap-show', ['basemap']);
+      bindVisibility(map, 'city-show', ['city-fill', 'city-line']);
+      bindVisibility(map, 'upload-show', ['upload']);
+      bindVisibility(map, 'lines-show', ['lines']);
+      bindOpacity(map, 'city-opacity', (value) => {
+        map.setPaintProperty('city-fill', 'fill-opacity', CITY_FILL_OPACITY * value);
+        map.setPaintProperty('city-line', 'line-opacity', value);
+      });
+      bindOpacity(map, 'upload-opacity', (value) => {
+        if (map.getLayer('upload')) map.setPaintProperty('upload', 'raster-opacity', value);
+      });
+      bindOpacity(map, 'lines-opacity', (value) => map.setPaintProperty('lines', 'line-opacity', value));
+      document.getElementById('upload-lock').addEventListener('change', (event) => {
+        for (const marker of markersRef.current) {
+          marker.setDraggable(!event.target.checked);
+          marker.getElement().hidden = event.target.checked;
+        }
+      });
+      document.getElementById('upload').addEventListener('change', async (event) => {
+        const file = event.target.files[0];
+        if (!file) return;
+        statusEl.textContent = `Reading ${file.name}…`;
+        let upload;
+        let size;
+        try {
+          upload = await readUpload(file);
+          size = await imageSize(upload.url);
+        } catch (error) {
+          statusEl.textContent = `Couldn't read ${file.name}: ${error.message}`;
+          return;
+        }
+        for (const marker of markersRef.current) marker.remove();
+        markersRef.current = showUpload(map, upload, size);
+        const lock = document.getElementById('upload-lock');
+        lock.checked = upload.corners !== null;
+        lock.disabled = upload.corners !== null;
+        statusEl.textContent = upload.corners
+          ? `${file.name} placed from its own map coordinates (GeoPDF), only in this browser.`
+          : `${file.name} has no map coordinates: drag its corners. It stays in this browser.`;
+      });
+    }
+
+    async function main() {
+      try {
+        await loadTiles();
+      } catch (error) {
+        statusEl.textContent = error.message;
+        return;
+      }
+      const map = new maplibregl.Map({ container: 'map', style: buildStyle(), center: CITY_CENTER, zoom: 11.5 });
+      map.addControl(new maplibregl.NavigationControl());
+      map.on('load', () => bindControls(map, { current: [] }));
+    }
+
+    main();
+  </script>
+</body>
+</html>
