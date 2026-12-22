@@ -28,7 +28,9 @@
       <legend>3. Generated lines</legend>
       <label><input type="checkbox" id="lines-show" checked> Show</label>
       <label>Opacity <input type="range" id="lines-opacity" min="0" max="1" step="0.05" value="1"></label>
-      <button type="button" disabled>Generate lines (to build)</button>
+      <label for="boundary-color">Boundary color:</label>
+      <input type="color" id="boundary-color" value="#8400a8">
+      <button type="button" id="generate-lines" disabled>Generate lines</button>
     </fieldset>
 
     <fieldset>
@@ -173,6 +175,269 @@
       // Constraint: pdf.js moves the buffer to its worker, so it gets a copy.
       const pdf = await pdfjs.getDocument({ data: bytes.slice() }).promise;
       const page = await pdf.getPage(1);
+      async function generateGeoJSON(selectedColor) {
+      const operatorList = await page.getOperatorList();
+      let currentStrokeColor = "";
+let currentLineWidth = 1;
+
+
+const targetStrokeColor = [
+    parseInt(selectedColor.slice(1, 3), 16),
+    parseInt(selectedColor.slice(3, 5), 16),
+    parseInt(selectedColor.slice(5, 7), 16)
+].join(",");
+
+const boundaryPaths = [];
+const styleStack = [];
+
+for (let i = 0; i < operatorList.fnArray.length; i++) {
+
+    const op = operatorList.fnArray[i];
+    const args = operatorList.argsArray[i];
+
+    if (op === pdfjs.OPS.save) {
+        styleStack.push({
+            color: currentStrokeColor,
+            width: currentLineWidth
+        });
+    }
+
+    if (op === pdfjs.OPS.restore) {
+        const state = styleStack.pop();
+
+        if (state) {
+            currentStrokeColor = state.color;
+            currentLineWidth = state.width;
+        }
+    }
+
+    if (op === pdfjs.OPS.setStrokeRGBColor) {
+        currentStrokeColor = Array.from(args).join(",");
+    }
+
+    if (op === pdfjs.OPS.setLineWidth) {
+        currentLineWidth = args[0];
+    }
+
+ if (
+    op === pdfjs.OPS.constructPath &&
+    currentStrokeColor === targetStrokeColor
+) {
+        boundaryPaths.push({
+            index: i,
+            width: currentLineWidth,
+            path: args
+        });
+    }
+}
+
+const decodedPaths = [];
+
+for (const item of boundaryPaths) {
+
+    const commands = item.path[0];
+    const coordinates = item.path[1];
+
+    let coordinateIndex = 0;
+    let points = [];
+    const segments = [];
+    let supported = true;
+
+    for (const command of commands) {
+
+        if (command === pdfjs.OPS.moveTo) {
+
+            if (points.length > 1) {
+                segments.push(points);
+            }
+
+            points = [[
+                coordinates[coordinateIndex++],
+                coordinates[coordinateIndex++]
+            ]];
+
+        } else if (command === pdfjs.OPS.lineTo) {
+
+            points.push([
+                coordinates[coordinateIndex++],
+                coordinates[coordinateIndex++]
+            ]);
+
+        } else if (command === pdfjs.OPS.closePath) {
+
+            if (points.length > 0) {
+                points.push([...points[0]]);
+            }
+
+        } else {
+
+            console.warn("Unsupported command:", command);
+            supported = false;
+            break;
+        }
+    }
+
+    if (!supported) continue;
+
+    if (points.length > 1) {
+        segments.push(points);
+    }
+
+    decodedPaths.push({
+        index: item.index,
+        segments: segments,
+        coordinatesConsumed: coordinateIndex,
+        expectedCoordinates: coordinates.length
+    });
+}
+
+let ctm = new DOMMatrix();
+
+const matrixStack = [];
+const pathMatrices = new Map();
+
+const targetIndices = new Set(
+    decodedPaths.map(item => item.index)
+);
+
+for (let i = 0; i < operatorList.fnArray.length; i++) {
+
+    const op = operatorList.fnArray[i];
+    const args = operatorList.argsArray[i];
+
+    if (op === pdfjs.OPS.save) {
+
+        matrixStack.push(DOMMatrix.fromMatrix(ctm));
+
+    } else if (op === pdfjs.OPS.restore) {
+
+        ctm = matrixStack.pop() || new DOMMatrix();
+
+    } else if (op === pdfjs.OPS.transform) {
+
+        ctm = ctm.multiply(
+            new DOMMatrix(Array.from(args))
+        );
+
+    } else if (op === pdfjs.OPS.paintFormXObjectBegin) {
+
+        matrixStack.push(DOMMatrix.fromMatrix(ctm));
+
+        if (args[0] && args[0].length === 6) {
+            ctm = ctm.multiply(
+                new DOMMatrix(Array.from(args[0]))
+            );
+        }
+
+    } else if (op === pdfjs.OPS.paintFormXObjectEnd) {
+
+        ctm = matrixStack.pop() || new DOMMatrix();
+    }
+
+    if (targetIndices.has(i)) {
+        pathMatrices.set(i, DOMMatrix.fromMatrix(ctm));
+    }
+}
+
+const transformedPaths = decodedPaths.map(item => {
+
+    const matrix = pathMatrices.get(item.index);
+
+    return {
+        index: item.index,
+        segments: item.segments.map(segment =>
+            segment.map(([x, y]) => {
+
+                const point = matrix.transformPoint(
+                    new DOMPoint(x, y)
+                );
+
+                return [point.x, point.y];
+            })
+        )
+    };
+});
+
+const generatedFeatures = [];
+
+if (frame) {
+
+    const [xMin, yMin, xMax, yMax] = frame.bbox;
+
+    const frameSize = {
+        width: xMax - xMin,
+        height: yMax - yMin
+    };
+
+    for (const item of transformedPaths) {
+
+        for (const segment of item.segments) {
+
+            const coordinates = segment.map(([x, y]) => {
+
+                const pixelX = x - xMin;
+                const pixelY = yMax - y;
+
+                return pixelToLngLat(
+                    pixelX,
+                    pixelY,
+                    frameSize,
+                    frame.corners
+                );
+            });
+
+            generatedFeatures.push({
+                type: "Feature",
+                properties: {
+                    pathIndex: item.index
+                },
+                geometry: {
+                    type: "LineString",
+                    coordinates: coordinates
+                }
+            });
+        }
+    }
+}
+
+const generatedGeoJSON = {
+    type: "FeatureCollection",
+    features: generatedFeatures
+};
+
+const invalidFeatures = generatedGeoJSON.features.filter(
+    (feature) => {
+        const geometry = feature.geometry;
+
+        return geometry.type !== "LineString" ||
+            geometry.coordinates.length < 2 ||
+            geometry.coordinates.some(([lng, lat]) =>
+                !Number.isFinite(lng) ||
+                !Number.isFinite(lat) ||
+                lng < -180 || lng > 180 ||
+                lat < -90 || lat > 90
+            );
+    }
+);
+
+if (invalidFeatures.length > 0) {
+    throw new Error("Invalid boundary geometry detected.");
+}
+
+console.log(
+    "GeoJSON validation passed:",
+    generatedGeoJSON.features.length,
+    "features"
+);
+
+
+console.log("GeoPDF frame:", frame);
+console.log("Generated GeoJSON:", generatedGeoJSON);
+console.log("Generated features:", generatedFeatures.length);
+
+     return generatedGeoJSON;
+    }
+
       const unscaled = page.getViewport({ scale: 1 });
       const scale = Math.min(2, MAX_RENDER_PX / Math.max(unscaled.width, unscaled.height));
       const viewport = page.getViewport({ scale });
@@ -181,7 +446,11 @@
       canvas.height = viewport.height;
       await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
       const image = frame ? cropToFrame(canvas, viewport, frame.bbox) : canvas;
-      return { url: image.toDataURL('image/png'), corners: frame ? frame.corners : null };
+      return {
+       url: image.toDataURL('image/png'),
+       corners: frame ? frame.corners : null,
+       generateGeoJSON: frame ? generateGeoJSON : null
+      };
     }
 
     async function readUpload(file) {
@@ -256,48 +525,131 @@
       document.getElementById(inputId).addEventListener('input', (event) => apply(Number(event.target.value)));
     }
 
-    function bindControls(map, markersRef) {
-      bindVisibility(map, 'basemap-show', ['basemap']);
-      bindVisibility(map, 'city-show', ['city-fill', 'city-line']);
-      bindVisibility(map, 'upload-show', ['upload']);
-      bindVisibility(map, 'lines-show', ['lines']);
-      bindOpacity(map, 'city-opacity', (value) => {
+
+
+function bindControls(map, markersRef) {
+
+    let pendingGenerator = null;
+    let uploadVersion = 0;
+
+    const generateButton =
+        document.getElementById('generate-lines');
+
+    generateButton.addEventListener('click', async () => {
+
+        if (!pendingGenerator) return;
+
+        const generator = pendingGenerator;
+        const version = uploadVersion;
+
+        generateButton.disabled = true;
+        statusEl.textContent = "Generating boundary lines...";
+
+        try {
+            const selectedColor =
+                document.getElementById('boundary-color').value;
+
+            const geojson = await generator(selectedColor);
+
+            if (version !== uploadVersion) return;
+
+            map.getSource('lines').setData(geojson);
+
+            statusEl.textContent =
+                `Generated ${geojson.features.length} boundary features.`;
+
+        } catch (error) {
+            if (version === uploadVersion) {
+                statusEl.textContent =
+                    `Generation failed: ${error.message}`;
+            }
+        } finally {
+            if (version === uploadVersion) {
+                generateButton.disabled = false;
+            }
+        }
+    });
+
+    bindVisibility(map, 'basemap-show', ['basemap']);
+    bindVisibility(map, 'city-show', ['city-fill', 'city-line']);
+    bindVisibility(map, 'upload-show', ['upload']);
+    bindVisibility(map, 'lines-show', ['lines']);
+
+    bindOpacity(map, 'city-opacity', (value) => {
         map.setPaintProperty('city-fill', 'fill-opacity', CITY_FILL_OPACITY * value);
         map.setPaintProperty('city-line', 'line-opacity', value);
-      });
-      bindOpacity(map, 'upload-opacity', (value) => {
-        if (map.getLayer('upload')) map.setPaintProperty('upload', 'raster-opacity', value);
-      });
-      bindOpacity(map, 'lines-opacity', (value) => map.setPaintProperty('lines', 'line-opacity', value));
-      document.getElementById('upload-lock').addEventListener('change', (event) => {
-        for (const marker of markersRef.current) {
-          marker.setDraggable(!event.target.checked);
-          marker.getElement().hidden = event.target.checked;
+    });
+
+    bindOpacity(map, 'upload-opacity', (value) => {
+        if (map.getLayer('upload')) {
+            map.setPaintProperty('upload', 'raster-opacity', value);
         }
-      });
-      document.getElementById('upload').addEventListener('change', async (event) => {
+    });
+
+    bindOpacity(map, 'lines-opacity', (value) => {
+        map.setPaintProperty('lines', 'line-opacity', value);
+    });
+
+    document.getElementById('upload-lock').addEventListener('change', (event) => {
+        for (const marker of markersRef.current) {
+            marker.setDraggable(!event.target.checked);
+            marker.getElement().hidden = event.target.checked;
+        }
+    });
+
+    document.getElementById('upload').addEventListener('change', async (event) => {
         const file = event.target.files[0];
         if (!file) return;
+
+        const version = ++uploadVersion;
+
+        pendingGenerator = null;
+        generateButton.disabled = true;
+
+        map.getSource('lines').setData({
+            type: "FeatureCollection",
+            features: []
+        });
+
         statusEl.textContent = `Reading ${file.name}…`;
+
         let upload;
         let size;
+
         try {
-          upload = await readUpload(file);
-          size = await imageSize(upload.url);
+            upload = await readUpload(file);
+            size = await imageSize(upload.url);
         } catch (error) {
-          statusEl.textContent = `Couldn't read ${file.name}: ${error.message}`;
-          return;
+            if (version === uploadVersion) {
+                statusEl.textContent =
+                    `Couldn't read ${file.name}: ${error.message}`;
+            }
+            return;
         }
-        for (const marker of markersRef.current) marker.remove();
+
+        if (version !== uploadVersion) return;
+
+        for (const marker of markersRef.current) {
+            marker.remove();
+        }
+
         markersRef.current = showUpload(map, upload, size);
+
+        pendingGenerator = upload.generateGeoJSON || null;
+
+        generateButton.disabled = !pendingGenerator;
+
         const lock = document.getElementById('upload-lock');
         lock.checked = upload.corners !== null;
         lock.disabled = upload.corners !== null;
+
         statusEl.textContent = upload.corners
-          ? `${file.name} placed from its own map coordinates (GeoPDF), only in this browser.`
-          : `${file.name} has no map coordinates: drag its corners. It stays in this browser.`;
-      });
-    }
+            ? `${file.name} placed from its own map coordinates (GeoPDF), only in this browser.`
+            : `${file.name} has no map coordinates: drag its corners. It stays in this browser.`;
+    });
+}
+
+
 
     async function main() {
       try {
